@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
 from config import TradingConfig
-from src.backtest import BacktestResult, _find_breakeven_raw_sell_price
-from src.costs import calculate_round_trip_costs
+from src.backtest import (
+    BacktestResult,
+    benchmark_values,
+    breakeven_sell_price,
+    closed_trade_row,
+    empty_backtest_result,
+    summarize_backtest,
+)
+from src.costs import TradeCostBreakdown, calculate_round_trip_costs
+
+DEFAULT_MIN_TURNOVER_INR = 500_000_000.0
+MIN_ENTRY_INR = 2000.0
+
+
+@dataclass(frozen=True)
+class MomentumTables:
+    """Date x ticker matrices the scan and the backtest both read."""
+
+    score: pd.DataFrame
+    close: pd.DataFrame
+    open: pd.DataFrame
+    low: pd.DataFrame
+    adr: pd.DataFrame
 
 
 def compute_market_breadth(ohlcv_map: dict[str, pd.DataFrame]) -> pd.Series:
@@ -23,16 +46,24 @@ def compute_market_breadth(ohlcv_map: dict[str, pd.DataFrame]) -> pd.Series:
     return pd.DataFrame(above_flags).mean(axis=1) * 100.0
 
 
-def _compute_momentum_tables(
+def compute_momentum_tables(
     ohlcv_map: dict[str, pd.DataFrame],
     tickers: list[str],
     cfg: TradingConfig,
     lookback: int = 90,
     skip_recent: int = 5,
-    min_turnover_inr: float = 500_000_000.0,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Compute daily momentum score, ADR, close, open, and low matrices."""
-    close_d, open_d, low_d, score_d, adr_d = {}, {}, {}, {}, {}
+    min_turnover_inr: float = DEFAULT_MIN_TURNOVER_INR,
+) -> MomentumTables:
+    """Daily momentum score, ADR, close, open and low matrices.
+
+    This is the costly part of both the scan and the backtest; a caller that runs
+    both builds the tables once and passes them to each.
+    """
+    close_d: dict[str, pd.Series] = {}
+    open_d: dict[str, pd.Series] = {}
+    low_d: dict[str, pd.Series] = {}
+    score_d: dict[str, pd.Series] = {}
+    adr_d: dict[str, pd.Series] = {}
     min_turn = max(cfg.min_daily_turnover_inr, min_turnover_inr)
 
     for tkr in tickers:
@@ -43,7 +74,7 @@ def _compute_momentum_tables(
             continue
         c = df["close"]
         o = df["open"]
-        l = df["low"]
+        low = df["low"]
 
         # Smoothed multi-horizon momentum (60d + 90d + 120d avg over 3d price) removes single-day timing luck
         c3 = c.rolling(3).mean()
@@ -52,7 +83,7 @@ def _compute_momentum_tables(
         r120 = (c3.shift(skip_recent) / c3.shift(120) - 1.0) * 100.0
         ret_lb = (r60 + r90 + r120) / 3.0
         vol_60 = c.pct_change().rolling(60).std() * np.sqrt(252) * 100.0
-        adr_20 = ((df["high"] - l) / c * 100.0).rolling(20).mean()
+        adr_20 = ((df["high"] - low) / c * 100.0).rolling(20).mean()
         turn_20 = (c * df["volume"]).rolling(20).mean()
         sma_100 = c.rolling(100).mean()
         hi_252 = df["high"].rolling(252, min_periods=120).max()
@@ -69,16 +100,16 @@ def _compute_momentum_tables(
 
         close_d[tkr] = c
         open_d[tkr] = o
-        low_d[tkr] = l
+        low_d[tkr] = low
         score_d[tkr] = score
         adr_d[tkr] = adr_20
 
-    return (
-        pd.DataFrame(score_d),
-        pd.DataFrame(close_d),
-        pd.DataFrame(open_d),
-        pd.DataFrame(low_d),
-        pd.DataFrame(adr_d),
+    return MomentumTables(
+        score=pd.DataFrame(score_d),
+        close=pd.DataFrame(close_d),
+        open=pd.DataFrame(open_d),
+        low=pd.DataFrame(low_d),
+        adr=pd.DataFrame(adr_d),
     )
 
 
@@ -92,23 +123,24 @@ def run_momentum_rotation_backtest(
     keep_buffer: int | None = None,
     breadth_threshold: float = 35.0,
     stop_loss_pct: float = 0.12,
-    min_turnover_inr: float = 500_000_000.0,
+    min_turnover_inr: float = DEFAULT_MIN_TURNOVER_INR,
+    tables: MomentumTables | None = None,
 ) -> BacktestResult:
     """Backtest Breadth-Protected Momentum Rotation with exact broker fees & next-open execution."""
     nifty = ohlcv_map.get(cfg.nifty_ticker)
     if nifty is None or nifty.empty:
-        return BacktestResult(pd.DataFrame(), pd.DataFrame(), {"total_trades": 0})
+        return empty_backtest_result()
 
     mask = nifty.index >= pd.Timestamp(start_date)
     if end_date:
         mask = mask & (nifty.index <= pd.Timestamp(end_date))
     all_dates = nifty.index[mask]
     if len(all_dates) < 25:
-        return BacktestResult(pd.DataFrame(), pd.DataFrame(), {"total_trades": 0})
+        return empty_backtest_result()
 
-    score_df, close_df, open_df, low_df, _ = _compute_momentum_tables(
-        ohlcv_map, tickers, cfg, min_turnover_inr=min_turnover_inr
-    )
+    if tables is None:
+        tables = compute_momentum_tables(ohlcv_map, tickers, cfg, min_turnover_inr=min_turnover_inr)
+    score_df, close_df, open_df, low_df = tables.score, tables.close, tables.open, tables.low
     breadth = compute_market_breadth(ohlcv_map)
 
     cash = float(cfg.capital_inr)
@@ -117,6 +149,14 @@ def run_momentum_rotation_backtest(
     equity_rows: list[dict] = []
     slip = cfg.slippage_pct_each_side
     top_n = max(1, cfg.max_open_positions)
+
+    def close_position(tkr: str, exit_dt: pd.Timestamp, fill: float, reason: str, costs: TradeCostBreakdown) -> float:
+        """Record the sale and drop the holding; returns the cash it frees."""
+        pos = holdings.pop(tkr)
+        closed_trades.append(
+            closed_trade_row(tkr, pos["dt"], exit_dt, pos["qty"], pos["ep"], fill, pos["days"], reason, costs)
+        )
+        return costs.sell_value - costs.total_charges
 
     for idx in range(1, len(all_dates)):
         sig_dt = all_dates[idx - 1]
@@ -138,48 +178,14 @@ def run_momentum_rotation_backtest(
                     if bar_high >= pos["be_price"]:
                         fill = max(bar_open, pos["be_price"]) * (1.0 - slip)
                         costs = calculate_round_trip_costs(pos["ep"], fill, pos["qty"], cfg.fees)
-                        cash += costs.sell_value - costs.total_charges
-                        closed_trades.append(
-                            {
-                                "ticker": tkr,
-                                "entry_date": pos["dt"],
-                                "exit_date": cur_dt.strftime("%Y-%m-%d"),
-                                "qty": pos["qty"],
-                                "entry_price": round(pos["ep"], 2),
-                                "exit_price": round(fill, 2),
-                                "hold_days": pos["days"],
-                                "exit_reason": "Never-Loss Breakeven Exit",
-                                "gross_pnl": costs.gross_pnl,
-                                "groww_charges": costs.total_charges,
-                                "net_pnl": costs.net_pnl,
-                                "net_return_pct": costs.net_return_pct,
-                            }
-                        )
-                        del holdings[tkr]
+                        cash += close_position(tkr, cur_dt, fill, "Never-Loss Breakeven Exit", costs)
                 elif bar_low <= pos["sl"]:
                     pos["sl_breached"] = True
             else:
                 if bar_low <= pos["sl"]:
                     fill = min(bar_open, pos["sl"]) * (1.0 - slip)
                     costs = calculate_round_trip_costs(pos["ep"], fill, pos["qty"], cfg.fees)
-                    cash += costs.sell_value - costs.total_charges
-                    closed_trades.append(
-                        {
-                            "ticker": tkr,
-                            "entry_date": pos["dt"],
-                            "exit_date": cur_dt.strftime("%Y-%m-%d"),
-                            "qty": pos["qty"],
-                            "entry_price": round(pos["ep"], 2),
-                            "exit_price": round(fill, 2),
-                            "hold_days": pos["days"],
-                            "exit_reason": "Stop-Loss (-12%)",
-                            "gross_pnl": costs.gross_pnl,
-                            "groww_charges": costs.total_charges,
-                            "net_pnl": costs.net_pnl,
-                            "net_return_pct": costs.net_return_pct,
-                        }
-                    )
-                    del holdings[tkr]
+                    cash += close_position(tkr, cur_dt, fill, f"Stop-Loss (-{stop_loss_pct * 100.0:.0f}%)", costs)
 
         # 2. Weekly Rank-Buffered Momentum Rotation Rebalance (eliminates single-day timing luck)
         if (idx - 1) % rebal_days == 0 and sig_dt in score_df.index:
@@ -196,31 +202,17 @@ def run_momentum_rotation_backtest(
 
             # Rotate out of stocks that fell outside Top-6 buffer (unless Never-Loss holds underwater stock)
             for tkr in list(holdings.keys()):
-                if tkr not in keep_pool and cur_dt in open_df.index and tkr in open_df.columns and pd.notna(open_df.loc[cur_dt, tkr]):
+                tradable = (
+                    cur_dt in open_df.index and tkr in open_df.columns and pd.notna(open_df.loc[cur_dt, tkr])
+                )
+                if tkr not in keep_pool and tradable:
                     pos = holdings[tkr]
                     sell_px = float(open_df.loc[cur_dt, tkr]) * (1.0 - slip)
                     costs = calculate_round_trip_costs(pos["ep"], sell_px, pos["qty"], cfg.fees)
                     if cfg.never_loss_mode and costs.net_pnl < 0:
                         pos["sl_breached"] = True
                         continue
-                    cash += costs.sell_value - costs.total_charges
-                    closed_trades.append(
-                        {
-                            "ticker": tkr,
-                            "entry_date": pos["dt"],
-                            "exit_date": cur_dt.strftime("%Y-%m-%d"),
-                            "qty": pos["qty"],
-                            "entry_price": round(pos["ep"], 2),
-                            "exit_price": round(sell_px, 2),
-                            "hold_days": pos["days"],
-                            "exit_reason": f"Rank Drop (Outside Top {buf_n})",
-                            "gross_pnl": costs.gross_pnl,
-                            "groww_charges": costs.total_charges,
-                            "net_pnl": costs.net_pnl,
-                            "net_return_pct": costs.net_return_pct,
-                        }
-                    )
-                    del holdings[tkr]
+                    cash += close_position(tkr, cur_dt, sell_px, f"Rank Drop (Outside Top {buf_n})", costs)
 
             # Fill any open slots with highest-ranked leaders
             slots_free = top_n - len(holdings)
@@ -231,7 +223,7 @@ def run_momentum_rotation_backtest(
                 invested_cost = sum(p["qty"] * p["ep"] for p in holdings.values())
                 usable_cash = min(cash, max(0.0, cfg.capital_inr - invested_cost))
 
-            if needed and usable_cash >= 2000.0:
+            if needed and usable_cash >= MIN_ENTRY_INR:
                 slot_cash = usable_cash / len(needed)
                 for tkr in needed:
                     if cur_dt in open_df.index and tkr in open_df.columns and pd.notna(open_df.loc[cur_dt, tkr]):
@@ -239,14 +231,14 @@ def run_momentum_rotation_backtest(
                         if buy_px <= 0:
                             continue
                         qty = int(min(cash, slot_cash) // buy_px)
-                        if qty >= 1 and (qty * buy_px) >= 2000.0:
+                        if qty >= 1 and (qty * buy_px) >= MIN_ENTRY_INR:
                             cash -= qty * buy_px
                             holdings[tkr] = {
                                 "qty": qty,
                                 "ep": buy_px,
                                 "dt": cur_dt.strftime("%Y-%m-%d"),
                                 "sl": buy_px * (1.0 - stop_loss_pct),
-                                "be_price": _find_breakeven_raw_sell_price(buy_px, qty, cfg.fees, slip),
+                                "be_price": breakeven_sell_price(buy_px, qty, cfg.fees, slip),
                                 "sl_breached": False,
                                 "days": 0,
                             }
@@ -271,48 +263,9 @@ def run_momentum_rotation_backtest(
 
     eq_df = pd.DataFrame(equity_rows)
     trades_df = pd.DataFrame(closed_trades)
-
     if not eq_df.empty:
-        n_close = nifty["close"].reindex(eq_df["date"]).ffill().bfill()
-        if not n_close.isna().all() and float(n_close.iloc[0]) > 0:
-            eq_df["benchmark_value"] = np.round(
-                cfg.capital_inr * (n_close.to_numpy(dtype=float) / float(n_close.iloc[0])),
-                2,
-            )
-        else:
-            eq_df["benchmark_value"] = float(cfg.capital_inr)
-
-        start_cap = float(cfg.capital_inr)
-        end_cap = float(eq_df["portfolio_value"].iloc[-1])
-        total_ret_pct = (end_cap - start_cap) / start_cap * 100.0
-        bench_ret_pct = (float(eq_df["benchmark_value"].iloc[-1]) - start_cap) / start_cap * 100.0
-        roll_max = eq_df["portfolio_value"].cummax()
-        max_dd_pct = float(((eq_df["portfolio_value"] - roll_max) / roll_max * 100.0).min())
-
-        if trades_df.empty:
-            win_rate = avg_net = avg_days = total_fees = 0.0
-        else:
-            win_rate = float((trades_df["net_pnl"] > 0).mean() * 100.0)
-            avg_net = float(trades_df["net_return_pct"].mean())
-            avg_days = float(trades_df["hold_days"].mean())
-            total_fees = float(trades_df["groww_charges"].sum())
-
-        metrics: dict[str, float | int] = {
-            "start_capital": round(start_cap, 2),
-            "end_capital": round(end_cap, 2),
-            "total_return_pct": round(total_ret_pct, 2),
-            "benchmark_return_pct": round(bench_ret_pct, 2),
-            "win_rate_pct": round(win_rate, 1),
-            "total_trades": int(len(trades_df)),
-            "avg_net_return_pct": round(avg_net, 2),
-            "avg_hold_days": round(avg_days, 1),
-            "max_drawdown_pct": round(max_dd_pct, 2),
-            "total_groww_fees_paid": round(total_fees, 2),
-            "still_open_at_end": int(len(holdings)),
-        }
-    else:
-        metrics = {"total_trades": 0}
-
+        eq_df["benchmark_value"] = benchmark_values(eq_df["date"], nifty, cfg.capital_inr)
+    metrics = summarize_backtest(eq_df, trades_df, cfg.capital_inr, still_open=len(holdings))
     return BacktestResult(equity_curve=eq_df, trades=trades_df, metrics=metrics)
 
 
@@ -323,34 +276,40 @@ def scan_momentum_picks(
     cfg: TradingConfig,
     breadth_threshold: float = 35.0,
     stop_loss_pct: float = 0.12,
-    min_turnover_inr: float = 500_000_000.0,
+    min_turnover_inr: float = DEFAULT_MIN_TURNOVER_INR,
     top_n: int = 6,
+    tables: MomentumTables | None = None,
 ) -> tuple[pd.DataFrame, dict[str, str | float]]:
     """Scan latest day for top Momentum Rotation leaders formatted for Today's Picks UI."""
     breadth = compute_market_breadth(ohlcv_map)
     cur_breadth = round(float(breadth.iloc[-1]), 1) if not breadth.empty else 50.0
-    nifty_df = ohlcv_map.get(cfg.nifty_ticker)
     vix_df = ohlcv_map.get(cfg.vix_ticker)
     vix_lvl = round(float(vix_df["close"].iloc[-1]), 2) if (vix_df is not None and not vix_df.empty) else 15.0
 
     if cur_breadth >= breadth_threshold:
         regime_info: dict[str, str | float] = {
             "status": f"Healthy Breadth ({cur_breadth}% above 50-EMA)",
-            "label": f"{cur_breadth}% of stocks are in uptrends (>= {breadth_threshold}% needed) — safe for Momentum Rotation.",
+            "label": (
+                f"{cur_breadth}% of stocks are in uptrends (>= {breadth_threshold}% needed)"
+                " — safe for Momentum Rotation."
+            ),
             "vix_level": vix_lvl,
             "risk_scale": 1.0,
         }
     else:
         regime_info = {
             "status": f"Weak Breadth ({cur_breadth}% above 50-EMA)",
-            "label": f"Only {cur_breadth}% of stocks are above 50-EMA (< {breadth_threshold}%) — stay in CASH to avoid crashes.",
+            "label": (
+                f"Only {cur_breadth}% of stocks are above 50-EMA (< {breadth_threshold}%)"
+                " — stay in CASH to avoid crashes."
+            ),
             "vix_level": vix_lvl,
             "risk_scale": 0.0,
         }
 
-    score_df, close_df, _, _, adr_df = _compute_momentum_tables(
-        ohlcv_map, tickers, cfg, min_turnover_inr=min_turnover_inr
-    )
+    if tables is None:
+        tables = compute_momentum_tables(ohlcv_map, tickers, cfg, min_turnover_inr=min_turnover_inr)
+    score_df, close_df, adr_df = tables.score, tables.close, tables.adr
     if score_df.empty:
         return pd.DataFrame(), regime_info
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -11,6 +12,8 @@ import yfinance as yf
 
 from config import DB_PATH
 from src.data_loader import ensure_db
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -129,22 +132,17 @@ def evaluate_company_health(
     )
 
 
+def _to_num(val: object, scale: float = 1.0) -> float | None:
+    """A Yahoo field as a rounded number; the feed mixes numbers, None, NaN and text."""
+    try:
+        number = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(number) else round(number * scale, 2)
+
+
 def _to_pct(val: object) -> float | None:
-    if val is None or pd.isna(val):
-        return None
-    try:
-        return round(float(val) * 100.0, 2)
-    except Exception:
-        return None
-
-
-def _to_num(val: object) -> float | None:
-    if val is None or pd.isna(val):
-        return None
-    try:
-        return round(float(val), 2)
-    except Exception:
-        return None
+    return _to_num(val, scale=100.0)
 
 
 def get_company_health_report(
@@ -184,8 +182,8 @@ def get_company_health_report(
         roe = _to_pct(info.get("returnOnEquity"))
         dte = _to_num(info.get("debtToEquity"))
         pe = _to_num(info.get("trailingPE") or info.get("forwardPE"))
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001 - yfinance raises many unrelated types; health is optional
+        logger.warning("fundamentals lookup failed for %s", ticker, exc_info=True)
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     conn = ensure_db(db_path)

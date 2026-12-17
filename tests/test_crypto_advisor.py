@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 
 from crypto_advisor import (
-    CryptoConfig,
     TOP8_CRYPTO_UNIVERSE,
+    CryptoConfig,
     run_crypto_backtest,
     scan_today_crypto_signals,
 )

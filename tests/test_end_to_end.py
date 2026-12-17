@@ -23,9 +23,9 @@ def _make_stock(n: int = 240, drift: float = 0.001, vol: float = 0.03, seed: int
     c = np.array(closes)
     o = c * (1.0 + rng.normal(0, 0.006, size=n))
     h = np.maximum(o, c) * (1.0 + rng.uniform(0.01, 0.03, size=n))
-    l = np.minimum(o, c) * (1.0 - rng.uniform(0.01, 0.03, size=n))
+    low = np.minimum(o, c) * (1.0 - rng.uniform(0.01, 0.03, size=n))
     v = rng.integers(1_500_000, 4_000_000, size=n).astype(float)
-    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "volume": v}, index=dates)
+    return pd.DataFrame({"open": o, "high": h, "low": low, "close": c, "volume": v}, index=dates)
 
 
 def test_end_to_end_ml_and_scanner():

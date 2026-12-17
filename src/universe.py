@@ -8,20 +8,23 @@ import pandas as pd
 from config import TradingConfig
 
 
-def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Compute Average True Range (ATR)."""
+def true_range(df: pd.DataFrame) -> pd.Series:
+    """Daily true range; computed once so several ATR periods can share it."""
     high = df["high"]
     low = df["low"]
     prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            high - low,
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    # fmax ignores NaN, so the first bar (no previous close) falls back to high - low.
+    return np.fmax(high - low, np.fmax((high - prev_close).abs(), (low - prev_close).abs()))
+
+
+def wilder_average(series: pd.Series, period: int) -> pd.Series:
+    """Wilder's smoothing, the average behind ATR and RSI."""
+    return series.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Compute Average True Range (ATR)."""
+    return wilder_average(true_range(df), period)
 
 
 def filter_high_swing_universe(

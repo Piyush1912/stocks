@@ -94,7 +94,7 @@ def scan_today_signals(
     all_scan_tickers = list(
         dict.fromkeys(
             universe_df["ticker"].tolist()
-            + [t for t in ohlcv_map.keys() if not t.startswith("^")]
+            + [t for t in ohlcv_map if not t.startswith("^")]
         )
     )
     for ticker in all_scan_tickers:

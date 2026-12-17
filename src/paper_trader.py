@@ -80,7 +80,9 @@ def open_paper_trade(
             ),
         )
         conn.commit()
-        return int(cur.lastrowid)
+        if cur.lastrowid is None:
+            raise RuntimeError("paper trade insert returned no row id")
+        return cur.lastrowid
     finally:
         conn.close()
 

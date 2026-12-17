@@ -16,7 +16,7 @@ from sklearn.ensemble import (
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline, make_pipeline
 
-from config import MODEL_PATH, STORAGE_DIR, TradingConfig
+from config import MODEL_PATH, TradingConfig
 from src.features import (
     ALL_FEATURE_COLUMNS,
     FEATURE_COLUMNS,
@@ -93,7 +93,7 @@ def build_panel_dataset(
         if ticker.startswith("^"):
             continue
         df = ohlcv_map.get(ticker)
-        if df is None or len(df) < 65:
+        if df is None:
             continue
         feat = compute_stock_features(df, regime_df, cfg)
         if feat.empty:
@@ -102,22 +102,16 @@ def build_panel_dataset(
             feat = label_triple_barrier(feat, cfg)
             if feat.empty:
                 continue
-
-        feat = feat.copy()
+        # Both steps above return fresh frames, so adding columns here cannot touch the cache.
         feat["ticker"] = ticker
         feat["date"] = feat.index
-        # Filter training rows to days where the stock actually met swing/liquidity sanity
-        # (prevents sleepy days from diluting high-swing patterns)
         frames.append(feat)
 
     if not frames:
         return pd.DataFrame()
 
-    panel = pd.concat(frames, ignore_index=True)
-    panel["date"] = pd.to_datetime(panel["date"])
-    panel = panel.sort_values(["date", "ticker"]).reset_index(drop=True)
-    panel = add_cross_sectional_ranks(panel, date_col="date")
-    return panel
+    panel = pd.concat(frames, ignore_index=True).sort_values(["date", "ticker"], ignore_index=True)
+    return add_cross_sectional_ranks(panel, date_col="date")
 
 
 def fit_model_on_df(train_df: pd.DataFrame, cfg: TradingConfig) -> TrainedSwingModel:
@@ -126,7 +120,7 @@ def fit_model_on_df(train_df: pd.DataFrame, cfg: TradingConfig) -> TrainedSwingM
     # Train specifically on candidate Dip/Pullback setups when enough history exists
     # so the model specializes in separating real bounces from falling knives.
     if "is_candidate_setup" in clean.columns:
-        setup_only = clean[clean["is_candidate_setup"] == True]
+        setup_only = clean[clean["is_candidate_setup"].astype(bool)]
         if len(setup_only) >= 300:
             clean = setup_only
     if len(clean) >= 500:
@@ -138,7 +132,8 @@ def fit_model_on_df(train_df: pd.DataFrame, cfg: TradingConfig) -> TrainedSwingM
         if len(filtered) >= 300:
             clean = filtered
 
-    use_cols = list(ALL_FEATURE_COLUMNS) if all(c in clean.columns for c in ALL_FEATURE_COLUMNS) else list(FEATURE_COLUMNS)
+    has_rank_features = set(ALL_FEATURE_COLUMNS) <= set(clean.columns)
+    use_cols = list(ALL_FEATURE_COLUMNS if has_rank_features else FEATURE_COLUMNS)
     X = clean[use_cols].copy()
 
     # Kaggle Winsorization: clip extreme 1st/99th percentile feature spikes on train fold only

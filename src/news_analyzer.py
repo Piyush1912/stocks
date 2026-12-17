@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import requests
 import yfinance as yf
+
+logger = logging.getLogger(__name__)
+
+WHITESPACE = re.compile(r"\s+")
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    )
+}
 
 # Domain-tuned Indian equity catalyst & red-flag phrases
 BULLISH_KEYWORDS: dict[str, float] = {
@@ -157,7 +168,7 @@ def analyze_headlines(
     severe_hit = False
 
     for item in raw_items:
-        title = html.unescape(re.sub(r"\s+", " ", item.get("title", "")).strip())
+        title = html.unescape(WHITESPACE.sub(" ", item.get("title", "")).strip())
         if not title:
             continue
         s, pos_hits, neg_hits = score_headline(title)
@@ -219,15 +230,9 @@ def fetch_google_news_rss(query: str, limit: int = 8, timeout: int = 8) -> list[
     """Fetch recent Indian market news headlines via Google News RSS (free, no API key)."""
     encoded = urllib.parse.quote_plus(query)
     url = f"https://news.google.com/rss/search?q={encoded}&hl=en-IN&gl=IN&ceid=IN:en"
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-        )
-    }
     items: list[dict[str, str]] = []
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
         for item in root.findall("./channel/item")[:limit]:
@@ -251,7 +256,8 @@ def fetch_google_news_rss(query: str, limit: int = 8, timeout: int = 8) -> list[
                     "link": link,
                 }
             )
-    except Exception:
+    except (requests.RequestException, ET.ParseError) as exc:
+        logger.warning("Google News fetch failed for %r: %s", query, exc)
         return []
     return items
 
@@ -273,7 +279,7 @@ def fetch_yfinance_news(ticker: str, limit: int = 6) -> list[dict[str, str]]:
             )
             pub_raw = content.get("pubDate") or entry.get("providerPublishTime") or ""
             if isinstance(pub_raw, (int, float)):
-                pub_str = datetime.fromtimestamp(pub_raw, tz=timezone.utc).strftime("%Y-%m-%d")
+                pub_str = datetime.fromtimestamp(pub_raw, tz=UTC).strftime("%Y-%m-%d")
             else:
                 pub_str = str(pub_raw)[:10]
             link = (
@@ -289,7 +295,8 @@ def fetch_yfinance_news(ticker: str, limit: int = 6) -> list[dict[str, str]]:
                     "link": str(link),
                 }
             )
-    except Exception:
+    except Exception:  # noqa: BLE001 - yfinance raises many unrelated types; news is optional
+        logger.warning("Yahoo news fetch failed for %s", ticker, exc_info=True)
         return []
     return items
 

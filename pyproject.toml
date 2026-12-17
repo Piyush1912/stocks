@@ -1,3 +1,32 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RET", "PERF", "BLE", "T20", "LOG", "G"]
+# SIM108 would fold None-guarded lookups into ternaries the type checker cannot follow.
+ignore = ["SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+# Streamlit help texts are long prose strings; wrapping them hurts more than it helps.
+"app.py" = ["E501"]
+# Test fixtures are literal data tables and step-by-step builders.
+"tests/*" = ["E501", "PERF401"]
+# The crypto advisor is a command-line report: its result goes to standard output.
+"crypto_advisor.py" = ["T20"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["app.py", "config.py", "crypto_advisor.py", "src", "benchmarks"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["yfinance.*", "plotly.*", "sklearn.*", "pandas.*", "requests.*"]
+ignore_missing_imports = true

@@ -12,13 +12,14 @@ Rules tailored for 24/7 high-volatility crypto & low-churn tax efficiency:
 from __future__ import annotations
 
 import argparse
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-import sqlite3
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
+
+from src.data_loader import download_daily_bars, normalize_ohlcv
 
 ROOT_DIR = Path(__file__).resolve().parent
 CRYPTO_DB_PATH = ROOT_DIR / "storage" / "crypto_advisor.db"
@@ -79,61 +80,22 @@ def sync_crypto_data(
     db_path: Path = CRYPTO_DB_PATH,
 ) -> dict[str, int]:
     """Download daily crypto OHLCV via yfinance and store in storage/crypto_advisor.db."""
+    raw = download_daily_bars(tickers, start_date)
+    frames = [f for f in (normalize_ohlcv(raw, sym) for sym in tickers) if f is not None]
+    if not frames:
+        return {"coins": 0, "rows": 0}
+
+    combined = pd.concat(frames, ignore_index=True)
     conn = _ensure_crypto_db(db_path)
     try:
-        raw = yf.download(
-            tickers=tickers if len(tickers) > 1 else tickers[0],
-            start=start_date,
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
-        frames: list[pd.DataFrame] = []
-        single_mode = len(tickers) == 1
-        for sym in tickers:
-            try:
-                if single_mode and not isinstance(raw.columns, pd.MultiIndex):
-                    sub = raw.copy()
-                elif isinstance(raw.columns, pd.MultiIndex):
-                    lvl0 = raw.columns.get_level_values(0)
-                    lvl1 = raw.columns.get_level_values(1)
-                    if sym in lvl0:
-                        sub = raw[sym].copy()
-                    elif sym in lvl1:
-                        sub = raw.xs(sym, axis=1, level=1).copy()
-                    else:
-                        continue
-                else:
-                    continue
-                sub = sub.rename(columns={c: str(c).lower().strip() for c in sub.columns})
-                req = ["open", "high", "low", "close", "volume"]
-                if not all(c in sub.columns for c in req):
-                    continue
-                sub = sub[req].dropna(subset=["open", "high", "low", "close"]).copy()
-                sub["volume"] = sub["volume"].fillna(0.0)
-                sub = sub[(sub["close"] > 0) & (sub["high"] >= sub["low"])]
-                if sub.empty:
-                    continue
-                if sub.index.tz is not None:
-                    sub.index = sub.index.tz_localize(None)
-                sub.index.name = "date"
-                df_out = sub.reset_index()
-                df_out["date"] = pd.to_datetime(df_out["date"]).dt.strftime("%Y-%m-%d")
-                df_out["ticker"] = sym
-                frames.append(df_out[["ticker", "date", "open", "high", "low", "close", "volume"]])
-            except Exception:
-                continue
-
-        if frames:
-            combined = pd.concat(frames, ignore_index=True)
-            conn.execute("DELETE FROM crypto_ohlcv")
-            combined.to_sql("crypto_ohlcv", conn, if_exists="append", index=False)
-            conn.commit()
-            return {"coins": int(combined["ticker"].nunique()), "rows": int(len(combined))}
-        return {"coins": 0, "rows": 0}
+        # Replace only the coins that downloaded, so a partial failure keeps the rest of the cache.
+        downloaded = [str(f["ticker"].iloc[0]) for f in frames]
+        conn.execute(f"DELETE FROM crypto_ohlcv WHERE ticker IN ({','.join('?' * len(downloaded))})", downloaded)
+        combined.to_sql("crypto_ohlcv", conn, if_exists="append", index=False)
+        conn.commit()
     finally:
         conn.close()
+    return {"coins": len(frames), "rows": len(combined)}
 
 
 def load_crypto_data(
@@ -177,7 +139,7 @@ def compute_crypto_indicators(
         c = df["close"].astype(float)
         o = df["open"].astype(float)
         h = df["high"].astype(float)
-        l = df["low"].astype(float)
+        low = df["low"].astype(float)
         ema50 = c.ewm(span=cfg.btc_ema_days, adjust=False).mean()
         c3 = c.rolling(3).mean()
         mom30 = (c3.shift(1) / c3.shift(30) - 1.0) * 100.0
@@ -186,10 +148,10 @@ def compute_crypto_indicators(
             {
                 "open": o,
                 "high": h,
-                "low": l,
+                "low": low,
                 "close": c,
                 "hi_breakout": h.rolling(cfg.entry_breakout_days).max().shift(1),
-                "lo_breakdown": l.rolling(cfg.exit_breakdown_days).min().shift(1),
+                "lo_breakdown": low.rolling(cfg.exit_breakdown_days).min().shift(1),
                 "ema50": ema50,
                 "mom30": mom30,
                 "score": mom30 / vol30,
@@ -267,7 +229,8 @@ def run_crypto_backtest(
                 eff_stop = max(eff_stop, pos["peak_close"] * (1.0 - cfg.trail_drop_pct))
 
             if bl <= eff_stop:
-                reason = "Trailing Profit Lock" if eff_stop > pos["entry_price"] else f"Hard SL (-{cfg.hard_stop_loss_pct*100:.0f}%)"
+                hard_sl = f"Hard SL (-{cfg.hard_stop_loss_pct * 100:.0f}%)"
+                reason = "Trailing Profit Lock" if eff_stop > pos["entry_price"] else hard_sl
                 _close_position(tkr, min(bo, eff_stop), dt, reason)
                 continue
 

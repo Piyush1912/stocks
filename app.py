@@ -10,22 +10,27 @@ import streamlit as st
 
 from config import DEFAULT_CUSTOM_WATCHLIST, MODEL_PATH, TradingConfig, get_broker_fee_config
 from src.backtest import BacktestResult, run_portfolio_backtest
-from src.costs import calculate_round_trip_costs
 from src.data_loader import (
     get_last_sync_date,
     get_target_tickers,
     load_cached_ohlcv,
+    normalize_ticker,
     sync_market_data,
 )
 from src.fundamentals import CompanyHealthReport, get_company_health_report
 from src.model import (
+    TrainedSwingModel,
     build_panel_dataset,
     fit_model_on_df,
     generate_walk_forward_predictions,
     load_model,
     save_model,
 )
-from src.momentum_rotation import run_momentum_rotation_backtest, scan_momentum_picks
+from src.momentum_rotation import (
+    compute_momentum_tables,
+    run_momentum_rotation_backtest,
+    scan_momentum_picks,
+)
 from src.news_analyzer import StockNewsReport, fetch_stock_news_report
 from src.notifier import format_signals_message, send_telegram_alert
 from src.paper_trader import (
@@ -39,9 +44,11 @@ from src.universe import filter_high_swing_universe
 
 st.set_page_config(
     page_title="AI Swing Trading Advisor",
-    page_icon="📈",
     layout="wide",
 )
+
+
+SENTIMENT_MARKS = {"Bullish": "▲", "Bearish": "▼"}
 
 
 def _plot_stock_setup(df: pd.DataFrame, ticker: str, entry: float, sl: float, tp: float) -> go.Figure:
@@ -63,7 +70,7 @@ def _plot_stock_setup(df: pd.DataFrame, ticker: str, entry: float, sl: float, tp
     fig.add_hline(y=sl, line_dash="dash", line_color="#ef4444", annotation_text=f"Safety Exit ₹{sl:.2f}")
     fig.update_layout(
         height=300,
-        margin=dict(l=10, r=10, t=25, b=10),
+        margin={"l": 10, "r": 10, "t": 25, "b": 10},
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
     )
@@ -78,7 +85,7 @@ def _plot_equity_curve(eq_df: pd.DataFrame, broker_name: str = "Dhan") -> go.Fig
             y=eq_df["portfolio_value"],
             mode="lines",
             name=f"AI Swing Strategy (After {broker_name} Fees)",
-            line=dict(color="#22c55e", width=2.5),
+            line={"color": "#22c55e", "width": 2.5},
         )
     )
     if "benchmark_value" in eq_df.columns:
@@ -88,17 +95,56 @@ def _plot_equity_curve(eq_df: pd.DataFrame, broker_name: str = "Dhan") -> go.Fig
                 y=eq_df["benchmark_value"],
                 mode="lines",
                 name="Nifty 50 (Buy & Hold)",
-                line=dict(color="#94a3b8", width=1.8, dash="dot"),
+                line={"color": "#94a3b8", "width": 1.8, "dash": "dot"},
             )
         )
     fig.update_layout(
         height=360,
-        margin=dict(l=10, r=10, t=30, b=10),
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
         yaxis_title="Portfolio Value (₹)",
         template="plotly_dark",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
     )
     return fig
+
+
+def _momentum_state(
+    market: dict[str, pd.DataFrame],
+    meta_df: pd.DataFrame,
+    tickers: list[str],
+    cfg: TradingConfig,
+    scan_cfg: TradingConfig,
+) -> dict[str, object]:
+    """Session values for Momentum Rotation: live picks, universe and backtest."""
+    # `scan_cfg` differs from `cfg` only in capital and position size, which the tables
+    # do not read, so the scan and the backtest can share one set.
+    tables = compute_momentum_tables(market, tickers, cfg)
+    signals_df, regime_info = scan_momentum_picks(market, meta_df, tickers, scan_cfg, tables=tables)
+    return {
+        "ohlcv_map": market,
+        "universe_df": filter_high_swing_universe(market, meta_df, scan_cfg),
+        "signals_df": signals_df,
+        "regime_info": regime_info,
+        "bt_result": run_momentum_rotation_backtest(market, tickers, cfg, tables=tables),
+    }
+
+
+def _dip_scan_state(
+    market: dict[str, pd.DataFrame],
+    meta_df: pd.DataFrame,
+    model: TrainedSwingModel,
+    scan_cfg: TradingConfig,
+) -> dict[str, object]:
+    """Session values for AI Dip / Pullback: live picks and universe from a trained model."""
+    universe_df = filter_high_swing_universe(market, meta_df, scan_cfg)
+    signals_df, regime_info = scan_today_signals(market, universe_df, model, scan_cfg)
+    return {
+        "ohlcv_map": market,
+        "universe_df": universe_df,
+        "signals_df": signals_df,
+        "regime_info": regime_info,
+        "prod_model": model,
+    }
 
 
 def main() -> None:
@@ -216,11 +262,7 @@ def main() -> None:
             help="Comma-separated NSE stock names (e.g. OLAELEC, SUZLON, PAYTM).",
         )
 
-        custom_tickers = [
-            f"{s.strip().upper()}.NS" if not s.strip().upper().endswith(".NS") else s.strip().upper()
-            for s in watchlist_text.split(",")
-            if s.strip()
-        ]
+        custom_tickers = [t for t in map(normalize_ticker, watchlist_text.split(",")) if t]
         min_pos = min(4500.0, round(capital * 0.45, 0))
         cfg = TradingConfig(
             capital_inr=float(capital),
@@ -260,8 +302,8 @@ def main() -> None:
         model_exists = MODEL_PATH.exists()
         st.write(f"**AI Model Status:** {'Ready' if model_exists else 'Needs first training'}")
 
-        run_full_pipeline = st.button("1. Download Prices & Train AI", type="primary", use_container_width=True)
-        run_scan_only = st.button("2. Scan Today's Picks (Fast)", use_container_width=True)
+        run_full_pipeline = st.button("1. Download Prices & Train AI", type="primary", width="stretch")
+        run_scan_only = st.button("2. Scan Today's Picks (Fast)", width="stretch")
 
     max_nifty = 120 if "Fast Scan" in scan_scope else None
     tickers, meta_df = get_target_tickers(cfg, custom_tickers=custom_tickers, max_nifty_symbols=max_nifty)
@@ -281,6 +323,16 @@ def main() -> None:
     )
 
     # Pipeline execution
+    def momentum_state(market: dict[str, pd.DataFrame]) -> dict[str, object]:
+        return _momentum_state(market, meta_df, tickers, cfg, scan_cfg) | {"cfg_key": cfg_key}
+
+    def dip_state(market: dict[str, pd.DataFrame], model: TrainedSwingModel) -> dict[str, object]:
+        state = _dip_scan_state(market, meta_df, model, scan_cfg) | {"cfg_key": cfg_key}
+        cached_oos = st.session_state.get("oos_df")
+        if cached_oos is not None and not cached_oos.empty:
+            state["bt_result"] = run_portfolio_backtest(cached_oos, market, cfg)
+        return state
+
     if run_full_pipeline:
         progress_bar = st.progress(0.0, text="Starting market data download...")
 
@@ -289,131 +341,70 @@ def main() -> None:
 
         sync_stats = sync_market_data(tickers, cfg, force_refresh=False, progress_cb=_cb)
         progress_bar.progress(0.75, text="Loading cached charts & building strategy...")
-        ohlcv_map = load_cached_ohlcv()
+        market = load_cached_ohlcv()
+        synced_note = (
+            f"Done! Downloaded {sync_stats['fetched']} new/updated stocks "
+            f"(reused {sync_stats['skipped_cached']} cached)."
+        )
 
         if is_momentum:
-            with st.spinner("Running Breadth-Protected Momentum Rotation backtest & live scan..."):
-                bt_result = run_momentum_rotation_backtest(ohlcv_map, tickers, cfg)
-                universe_df = filter_high_swing_universe(ohlcv_map, meta_df, scan_cfg)
-                signals_df, regime_info = scan_momentum_picks(ohlcv_map, meta_df, tickers, scan_cfg)
-                st.session_state["ohlcv_map"] = ohlcv_map
-                st.session_state["universe_df"] = universe_df
-                st.session_state["signals_df"] = signals_df
-                st.session_state["regime_info"] = regime_info
-                st.session_state["bt_result"] = bt_result
-                st.session_state["cfg_key"] = cfg_key
+            with st.spinner("Running the Momentum Rotation backtest & live scan..."):
+                st.session_state.update(momentum_state(market))
             progress_bar.empty()
-            st.success(
-                f"Done! Downloaded {sync_stats['fetched']} new/updated stocks "
-                f"(reused {sync_stats['skipped_cached']} cached). Momentum Rotation ready!"
-            )
+            st.success(f"{synced_note} {strategy_mode.split(' (')[0]} ready!")
         else:
             with st.spinner("Training Walk-Forward AI & running past test (backtest)..."):
-                panel_df = build_panel_dataset(ohlcv_map, tickers, cfg, include_labels=True)
+                panel_df = build_panel_dataset(market, tickers, cfg, include_labels=True)
                 if panel_df.empty:
                     st.error("Not enough price history downloaded yet. Check your internet connection and retry.")
                     return
 
                 oos_df = generate_walk_forward_predictions(panel_df, cfg, n_splits=4)
-                bt_result = run_portfolio_backtest(oos_df, ohlcv_map, cfg) if not oos_df.empty else None
-
                 prod_model = fit_model_on_df(panel_df, cfg)
                 save_model(prod_model)
-
-                universe_df = filter_high_swing_universe(ohlcv_map, meta_df, scan_cfg)
-                signals_df, regime_info = scan_today_signals(ohlcv_map, universe_df, prod_model, scan_cfg)
-
-                st.session_state["ohlcv_map"] = ohlcv_map
-                st.session_state["universe_df"] = universe_df
-                st.session_state["signals_df"] = signals_df
-                st.session_state["regime_info"] = regime_info
                 st.session_state["oos_df"] = oos_df
-                st.session_state["bt_result"] = bt_result
-                st.session_state["prod_model"] = prod_model
-                st.session_state["cfg_key"] = cfg_key
+                st.session_state["bt_result"] = None
+                st.session_state.update(dip_state(market, prod_model))
 
             progress_bar.empty()
-            st.success(
-                f"Done! Downloaded {sync_stats['fetched']} new/updated stocks "
-                f"(reused {sync_stats['skipped_cached']} cached). Trained on {prod_model.train_rows:,} historical setups."
-            )
+            st.success(f"{synced_note} Trained on {prod_model.train_rows:,} historical setups.")
 
     elif run_scan_only:
-        ohlcv_map = load_cached_ohlcv()
-        if not ohlcv_map:
+        market = load_cached_ohlcv()
+        if not market:
             st.warning("Please click **1. Download Prices & Train AI** first to set up local data.")
         elif is_momentum:
-            with st.spinner("Scanning Momentum Rotation leaders..."):
-                universe_df = filter_high_swing_universe(ohlcv_map, meta_df, scan_cfg)
-                signals_df, regime_info = scan_momentum_picks(ohlcv_map, meta_df, tickers, scan_cfg)
-                bt_result = run_momentum_rotation_backtest(ohlcv_map, tickers, cfg)
-                st.session_state["ohlcv_map"] = ohlcv_map
-                st.session_state["universe_df"] = universe_df
-                st.session_state["signals_df"] = signals_df
-                st.session_state["regime_info"] = regime_info
-                st.session_state["bt_result"] = bt_result
-                st.session_state["cfg_key"] = cfg_key
+            with st.spinner("Scanning for today's leaders..."):
+                st.session_state.update(momentum_state(market))
         else:
-            prod_model = load_model()
-            if prod_model is None:
+            saved_model = load_model()
+            if saved_model is None:
                 st.warning("Please click **1. Download Prices & Train AI** first to train the AI Dip model.")
             else:
                 with st.spinner("Scanning fast-moving stocks..."):
-                    universe_df = filter_high_swing_universe(ohlcv_map, meta_df, scan_cfg)
-                    signals_df, regime_info = scan_today_signals(ohlcv_map, universe_df, prod_model, scan_cfg)
-                    st.session_state["ohlcv_map"] = ohlcv_map
-                    st.session_state["universe_df"] = universe_df
-                    st.session_state["signals_df"] = signals_df
-                    st.session_state["regime_info"] = regime_info
-                    st.session_state["prod_model"] = prod_model
+                    st.session_state.update(dip_state(market, saved_model))
 
     # Auto-load cached data & model on fresh page load, and auto-rescore when settings change
-    if run_full_pipeline:
-        pass
     elif "ohlcv_map" not in st.session_state:
-        cached_map = load_cached_ohlcv()
-        saved_model = load_model()
-        if cached_map:
-            universe_df = filter_high_swing_universe(cached_map, meta_df, scan_cfg)
-            if is_momentum:
-                signals_df, regime_info = scan_momentum_picks(cached_map, meta_df, tickers, scan_cfg)
-                st.session_state["bt_result"] = run_momentum_rotation_backtest(cached_map, tickers, cfg)
-                st.session_state["ohlcv_map"] = cached_map
-                st.session_state["universe_df"] = universe_df
-                st.session_state["signals_df"] = signals_df
-                st.session_state["regime_info"] = regime_info
-                st.session_state["cfg_key"] = cfg_key
-            elif saved_model is not None:
-                signals_df, regime_info = scan_today_signals(cached_map, universe_df, saved_model, scan_cfg)
-                st.session_state["ohlcv_map"] = cached_map
-                st.session_state["universe_df"] = universe_df
-                st.session_state["signals_df"] = signals_df
-                st.session_state["regime_info"] = regime_info
-                st.session_state["prod_model"] = saved_model
-                st.session_state["cfg_key"] = cfg_key
-    elif (
-        st.session_state.get("cfg_key") != cfg_key
-        and st.session_state.get("ohlcv_map")
-    ):
-        cached_map = st.session_state["ohlcv_map"]
-        universe_df = filter_high_swing_universe(cached_map, meta_df, scan_cfg)
+        market = load_cached_ohlcv()
+        if market and is_momentum:
+            st.session_state.update(momentum_state(market))
+        elif market and (loaded_model := load_model()) is not None:
+            st.session_state.update(dip_state(market, loaded_model))
+    elif st.session_state.get("cfg_key") != cfg_key and st.session_state.get("ohlcv_map"):
+        market = st.session_state["ohlcv_map"]
+        dip_model = st.session_state.get("prod_model") or (None if is_momentum else load_model())
         if is_momentum:
-            signals_df, regime_info = scan_momentum_picks(cached_map, meta_df, tickers, scan_cfg)
-            st.session_state["universe_df"] = universe_df
-            st.session_state["signals_df"] = signals_df
-            st.session_state["regime_info"] = regime_info
-            st.session_state["bt_result"] = run_momentum_rotation_backtest(cached_map, tickers, cfg)
-            st.session_state["cfg_key"] = cfg_key
-        elif st.session_state.get("prod_model") is not None:
-            saved_model = st.session_state["prod_model"]
-            signals_df, regime_info = scan_today_signals(cached_map, universe_df, saved_model, scan_cfg)
-            st.session_state["universe_df"] = universe_df
-            st.session_state["signals_df"] = signals_df
-            st.session_state["regime_info"] = regime_info
-            cached_oos = st.session_state.get("oos_df")
-            if cached_oos is not None and not cached_oos.empty:
-                st.session_state["bt_result"] = run_portfolio_backtest(cached_oos, cached_map, cfg)
-            st.session_state["cfg_key"] = cfg_key
+            st.session_state.update(momentum_state(market))
+        elif dip_model is not None:
+            st.session_state.update(dip_state(market, dip_model))
+        else:
+            # Without a trained model there is nothing to show for this mode; clearing the
+            # previous strategy's picks stops them appearing under the wrong heading.
+            st.session_state.update(
+                {"signals_df": pd.DataFrame(), "bt_result": None, "regime_info": {}, "cfg_key": cfg_key}
+            )
+            st.warning("Please click **1. Download Prices & Train AI** first to train the AI Dip model.")
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
@@ -522,7 +513,7 @@ def main() -> None:
                                         )
                                     else:
                                         st.warning(
-                                            f"Note: **Groww** charges ₹5+ minimum brokerage per order. Splitting into 3 buys adds extra fees; "
+                                            f"Note: **{broker_name}** charges ₹5+ minimum brokerage per order. Splitting into 3 buys adds extra fees; "
                                             "buying in 1 order (or switching to Dhan / FYERS / Zerodha) saves money."
                                         )
                                     st.markdown(
@@ -546,11 +537,7 @@ def main() -> None:
                                 elif frep.verdict != "Unavailable":
                                     st.info(f"**Company Health: {frep.verdict}** — {frep.summary}")
 
-                            if auto_fetch_news and tkr_key not in news_cache:
-                                news_cache[tkr_key] = fetch_stock_news_report(
-                                    tkr_key, company_name=str(row["company_name"])
-                                )
-                            elif st.button(f"Check Live News for {sym}", key=f"news_{idx}_{sym}"):
+                            if auto_fetch_news and tkr_key not in news_cache or st.button(f"Check Live News for {sym}", key=f"news_{idx}_{sym}"):
                                 news_cache[tkr_key] = fetch_stock_news_report(
                                     tkr_key, company_name=str(row["company_name"])
                                 )
@@ -568,7 +555,7 @@ def main() -> None:
                                 if rep.headlines:
                                     with st.expander(f"See {len(rep.headlines)} Recent News Headlines"):
                                         for h in rep.headlines[:5]:
-                                            tag = "🟢" if h.sentiment == "Bullish" else ("🔴" if h.sentiment == "Bearish" else "⚪")
+                                            tag = SENTIMENT_MARKS.get(h.sentiment, "•")
                                             if h.link:
                                                 st.markdown(f"{tag} [{h.title}]({h.link}) — *{h.source}* ({h.published})")
                                             else:
@@ -597,7 +584,7 @@ def main() -> None:
                                         float(row["stop_loss"]),
                                         float(row["target_price"]),
                                     ),
-                                    use_container_width=True,
+                                    width="stretch",
                                 )
 
     # ---------------- TAB 2: PRACTICE PORTFOLIO ----------------
@@ -663,7 +650,7 @@ def main() -> None:
                         "net_pnl",
                     ]
                 ].rename(columns={"groww_charges": "broker_charges"}),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -693,7 +680,7 @@ def main() -> None:
                     "(waiting to recover above breakeven in Never Loss Mode)."
                 )
 
-            st.plotly_chart(_plot_equity_curve(bt_result.equity_curve, broker_name=broker_name), use_container_width=True)
+            st.plotly_chart(_plot_equity_curve(bt_result.equity_curve, broker_name=broker_name), width="stretch")
 
             if not bt_result.trades.empty:
                 max_held_info = (
@@ -707,7 +694,7 @@ def main() -> None:
                 )
                 st.dataframe(
                     bt_result.trades.rename(columns={"groww_charges": "broker_charges"}),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -722,7 +709,7 @@ def main() -> None:
             if universe_df.empty:
                 st.info("Sync prices first to inspect qualified fast-moving stocks.")
             else:
-                st.dataframe(universe_df, use_container_width=True, hide_index=True)
+                st.dataframe(universe_df, width="stretch", hide_index=True)
 
         with col_right:
             st.subheader("Telegram Alert Preview (Ready for Later)")

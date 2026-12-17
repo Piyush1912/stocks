@@ -30,9 +30,10 @@ def test_evaluate_strong_vs_weak_company():
 
 
 def test_fundamentals_sqlite_cache_read(tmp_path: Path):
+    from datetime import datetime
+
     from src.data_loader import ensure_db
     from src.fundamentals import _ensure_fundamentals_table
-    from datetime import datetime
 
     db_file = tmp_path / "fund_test.db"
     _ensure_fundamentals_table(db_file)

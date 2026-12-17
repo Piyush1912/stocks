@@ -8,10 +8,12 @@ import numpy as np
 import pandas as pd
 
 from config import GrowwFeeConfig, TradingConfig
-from src.costs import calculate_round_trip_costs, estimate_net_return_pct
+from src.costs import TradeCostBreakdown, calculate_round_trip_costs, estimate_net_return_pct
+
+Metrics = dict[str, float | int]
 
 
-def _find_breakeven_raw_sell_price(
+def breakeven_sell_price(
     entry_price: float,
     qty: int,
     fee_cfg: GrowwFeeConfig,
@@ -34,7 +36,93 @@ def _find_breakeven_raw_sell_price(
 class BacktestResult:
     equity_curve: pd.DataFrame
     trades: pd.DataFrame
-    metrics: dict[str, float | int]
+    metrics: Metrics
+
+
+def empty_backtest_result() -> BacktestResult:
+    """Result for a run that had nothing to simulate."""
+    return BacktestResult(pd.DataFrame(), pd.DataFrame(), {"total_trades": 0})
+
+
+def closed_trade_row(
+    ticker: str,
+    entry_date: str,
+    exit_date: pd.Timestamp,
+    quantity: int,
+    entry_price: float,
+    exit_price: float,
+    hold_days: int,
+    exit_reason: str,
+    costs: TradeCostBreakdown,
+) -> dict[str, str | float | int]:
+    """One row of the trades table; every strategy reports closed trades in this shape."""
+    return {
+        "ticker": ticker,
+        "entry_date": entry_date,
+        "exit_date": exit_date.strftime("%Y-%m-%d"),
+        "qty": quantity,
+        "entry_price": round(entry_price, 2),
+        "exit_price": round(exit_price, 2),
+        "hold_days": hold_days,
+        "exit_reason": exit_reason,
+        "gross_pnl": costs.gross_pnl,
+        "groww_charges": costs.total_charges,
+        "net_pnl": costs.net_pnl,
+        "net_return_pct": costs.net_return_pct,
+    }
+
+
+def benchmark_values(
+    dates: pd.Series,
+    nifty_df: pd.DataFrame | None,
+    capital_inr: float,
+) -> np.ndarray | float:
+    """What the same capital would be worth in the Nifty 50 on each date; flat when there is no index data."""
+    if nifty_df is None or nifty_df.empty:
+        return float(capital_inr)
+    n_close = nifty_df["close"].reindex(dates).ffill().bfill()
+    if n_close.isna().all() or float(n_close.iloc[0]) <= 0:
+        return float(capital_inr)
+    return np.round(capital_inr * (n_close.to_numpy(dtype=float) / float(n_close.iloc[0])), 2)
+
+
+def summarize_backtest(
+    eq_df: pd.DataFrame,
+    trades_df: pd.DataFrame,
+    capital_inr: float,
+    still_open: int,
+) -> Metrics:
+    """Headline numbers for a finished run; `eq_df` must already hold `benchmark_value`."""
+    if eq_df.empty:
+        return {"total_trades": 0}
+
+    start_cap = float(capital_inr)
+    end_cap = float(eq_df["portfolio_value"].iloc[-1])
+    bench_end = float(eq_df["benchmark_value"].iloc[-1])
+    roll_max = eq_df["portfolio_value"].cummax()
+    drawdown_pct = (eq_df["portfolio_value"] - roll_max) / roll_max * 100.0
+
+    if trades_df.empty:
+        win_rate = avg_net = avg_days = total_fees = 0.0
+    else:
+        win_rate = float((trades_df["net_pnl"] > 0).mean() * 100.0)
+        avg_net = float(trades_df["net_return_pct"].mean())
+        avg_days = float(trades_df["hold_days"].mean())
+        total_fees = float(trades_df["groww_charges"].sum())
+
+    return {
+        "start_capital": round(start_cap, 2),
+        "end_capital": round(end_cap, 2),
+        "total_return_pct": round((end_cap - start_cap) / start_cap * 100.0, 2),
+        "benchmark_return_pct": round((bench_end - start_cap) / start_cap * 100.0, 2),
+        "win_rate_pct": round(win_rate, 1),
+        "total_trades": len(trades_df),
+        "avg_net_return_pct": round(avg_net, 2),
+        "avg_hold_days": round(avg_days, 1),
+        "max_drawdown_pct": round(float(drawdown_pct.min()), 2),
+        "total_groww_fees_paid": round(total_fees, 2),
+        "still_open_at_end": still_open,
+    }
 
 
 def run_portfolio_backtest(
@@ -50,20 +138,14 @@ def run_portfolio_backtest(
     - Applies exact Groww Equity Delivery brokerage, STT, stamp duty, DP, and GST.
     """
     if oos_df.empty:
-        return BacktestResult(
-            equity_curve=pd.DataFrame(),
-            trades=pd.DataFrame(),
-            metrics={"total_trades": 0},
-        )
+        return empty_backtest_result()
 
-    scored = oos_df.copy()
-    scored["date"] = pd.to_datetime(scored["date"])
+    scored = oos_df.assign(date=pd.to_datetime(oos_df["date"]))
     all_dates = np.sort(scored["date"].unique())
 
-    # Group signals by signal_date
-    signals_by_date: dict[pd.Timestamp, pd.DataFrame] = {
-        dt: grp.copy() for dt, grp in scored.groupby("date")
-    }
+    # Each day's candidates are filtered into new frames before any column is added,
+    # so the groups can be shared views of `scored` instead of one copy per day.
+    signals_by_date: dict[pd.Timestamp, pd.DataFrame] = dict(iter(scored.groupby("date")))
 
     cash = float(cfg.capital_inr)
     open_positions: list[dict] = []
@@ -158,20 +240,17 @@ def run_portfolio_backtest(
                 # On entry we reserved buy_value; now we receive sell_value minus all charges
                 cash += costs.sell_value - costs.total_charges
                 closed_trades.append(
-                    {
-                        "ticker": tkr,
-                        "entry_date": pos["entry_date"].strftime("%Y-%m-%d"),
-                        "exit_date": cur_dt.strftime("%Y-%m-%d"),
-                        "qty": pos["qty"],
-                        "entry_price": round(pos["entry_price"], 2),
-                        "exit_price": round(exit_price, 2),
-                        "hold_days": pos["days_held"],
-                        "exit_reason": exit_reason,
-                        "gross_pnl": costs.gross_pnl,
-                        "groww_charges": costs.total_charges,
-                        "net_pnl": costs.net_pnl,
-                        "net_return_pct": costs.net_return_pct,
-                    }
+                    closed_trade_row(
+                        tkr,
+                        pos["entry_date"].strftime("%Y-%m-%d"),
+                        cur_dt,
+                        pos["qty"],
+                        pos["entry_price"],
+                        exit_price,
+                        pos["days_held"],
+                        exit_reason,
+                        costs,
+                    )
                 )
             else:
                 still_open.append(pos)
@@ -209,7 +288,7 @@ def run_portfolio_backtest(
                     avg_entry = (pos["qty"] * pos["entry_price"] + add_cost) / tot_qty
                     pos["qty"] = tot_qty
                     pos["entry_price"] = avg_entry
-                    pos["breakeven_raw_price"] = _find_breakeven_raw_sell_price(
+                    pos["breakeven_raw_price"] = breakeven_sell_price(
                         avg_entry, tot_qty, cfg.fees, slip
                     )
                     pos["step2_pending"] = False
@@ -331,7 +410,7 @@ def run_portfolio_backtest(
                             continue
 
                         cash -= invested
-                        be_raw = _find_breakeven_raw_sell_price(entry_price, qty, cfg.fees, slip)
+                        be_raw = breakeven_sell_price(entry_price, qty, cfg.fees, slip)
                         open_positions.append(
                             {
                                 "ticker": tkr,
@@ -373,59 +452,12 @@ def run_portfolio_backtest(
 
     eq_df = pd.DataFrame(equity_rows)
     trades_df = pd.DataFrame(closed_trades)
+    if not eq_df.empty:
+        eq_df["benchmark_value"] = benchmark_values(
+            eq_df["date"], ohlcv_map.get(cfg.nifty_ticker), cfg.capital_inr
+        )
 
-    # Align Nifty 50 benchmark
-    nifty_df = ohlcv_map.get(cfg.nifty_ticker)
-    if not eq_df.empty and nifty_df is not None and not nifty_df.empty:
-        n_close = nifty_df["close"].reindex(eq_df["date"]).ffill().bfill()
-        if not n_close.isna().all() and float(n_close.iloc[0]) > 0:
-            eq_df["benchmark_value"] = np.round(
-                cfg.capital_inr * (n_close.to_numpy(dtype=float) / float(n_close.iloc[0])),
-                2,
-            )
-        else:
-            eq_df["benchmark_value"] = float(cfg.capital_inr)
-    elif not eq_df.empty:
-        eq_df["benchmark_value"] = float(cfg.capital_inr)
-
-    # Metrics
-    if eq_df.empty:
-        metrics: dict[str, float | int] = {"total_trades": 0}
-    else:
-        start_cap = float(cfg.capital_inr)
-        end_cap = float(eq_df["portfolio_value"].iloc[-1])
-        total_ret_pct = (end_cap - start_cap) / start_cap * 100.0
-        bench_end = float(eq_df["benchmark_value"].iloc[-1])
-        bench_ret_pct = (bench_end - start_cap) / start_cap * 100.0
-
-        roll_max = eq_df["portfolio_value"].cummax()
-        dd = (eq_df["portfolio_value"] - roll_max) / roll_max * 100.0
-        max_dd_pct = float(dd.min()) if not dd.empty else 0.0
-
-        if trades_df.empty:
-            win_rate = 0.0
-            avg_net = 0.0
-            avg_days = 0.0
-            total_fees = 0.0
-        else:
-            win_rate = float((trades_df["net_pnl"] > 0).mean() * 100.0)
-            avg_net = float(trades_df["net_return_pct"].mean())
-            avg_days = float(trades_df["hold_days"].mean())
-            total_fees = float(trades_df["groww_charges"].sum())
-
-        metrics = {
-            "start_capital": round(start_cap, 2),
-            "end_capital": round(end_cap, 2),
-            "total_return_pct": round(total_ret_pct, 2),
-            "benchmark_return_pct": round(bench_ret_pct, 2),
-            "win_rate_pct": round(win_rate, 1),
-            "total_trades": int(len(trades_df)),
-            "avg_net_return_pct": round(avg_net, 2),
-            "avg_hold_days": round(avg_days, 1),
-            "max_drawdown_pct": round(max_dd_pct, 2),
-            "total_groww_fees_paid": round(total_fees, 2),
-            "still_open_at_end": int(len(open_positions)),
-            "max_simultaneous_open": int(eq_df["open_positions"].max()) if not eq_df.empty else 0,
-        }
-
+    metrics = summarize_backtest(eq_df, trades_df, cfg.capital_inr, still_open=len(open_positions))
+    if not eq_df.empty:
+        metrics["max_simultaneous_open"] = int(eq_df["open_positions"].max())
     return BacktestResult(equity_curve=eq_df, trades=trades_df, metrics=metrics)

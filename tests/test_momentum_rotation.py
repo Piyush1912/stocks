@@ -20,9 +20,9 @@ def _make_trend_stock(n: int = 300, daily_drift: float = 0.002, seed: int = 1) -
     c = np.array(closes)
     o = c * (1.0 + rng.normal(0, 0.004, size=n))
     h = np.maximum(o, c) * 1.02
-    l = np.minimum(o, c) * 0.98
+    low = np.minimum(o, c) * 0.98
     v = np.full(n, 8_000_000.0)
-    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "volume": v}, index=dates)
+    return pd.DataFrame({"open": o, "high": h, "low": low, "close": c, "volume": v}, index=dates)
 
 
 def test_momentum_rotation_backtest_and_scanner():
